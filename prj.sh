@@ -269,6 +269,47 @@ cmd_new() {
   exit 0
 }
 
+# Extracts the "namespace/repo" path carried by a git URI, so a clone mirrors
+# the remote layout instead of flattening everything at the root of PROJ_PATH.
+#
+#   git@github.com:acme/api.git          → acme/api
+#   https://gitlab.com/acme/team/api.git → acme/team/api
+#   ssh://git@host:2222/acme/api.git     → acme/api
+#   /srv/git/api.git                     → api          (no namespace available)
+repo_path_from_uri() {
+  local uri="${1%/}"
+  local path
+
+  if [[ "$uri" == file://* ]]; then
+    path="${uri#file://}" # local repo behind a URL: no namespace to reuse
+    path="${path##*/}"
+  elif [[ "$uri" == *://* ]]; then
+    path="${uri#*://}" # drop scheme
+    path="${path#*@}"  # drop user@
+    path="${path#*/}"  # drop host[:port]
+  elif [[ "$uri" == *:* && "$uri" != /* ]]; then
+    path="${uri#*:}" # scp-like syntax: user@host:namespace/repo.git
+  else
+    path="${uri##*/}" # plain local path: keep the repo dir only
+  fi
+
+  path="${path%.git}"
+
+  # Sanitize each segment, drop the empty/traversal ones, rejoin with "/".
+  local -a parts=()
+  local seg
+  local IFS='/'
+  for seg in $path; do
+    seg="${seg// /-}"
+    seg="${seg//[^a-zA-Z0-9_.-]/}"
+    [[ -z "$seg" || "$seg" == "." || "$seg" == ".." ]] && continue
+    parts+=("$(echo "$seg" | tr '[:upper:]' '[:lower:]')")
+  done
+
+  [[ ${#parts[@]} -eq 0 ]] && return 1
+  echo "${parts[*]}"
+}
+
 # === Clone repo ===
 cmd_clone() {
   check_proj_path || return 1
@@ -281,8 +322,10 @@ cmd_clone() {
   if [[ -n "$custom" ]]; then
     name="${custom// /-}"
   else
-    name=$(basename "$uri" .git)
-    name="$(echo "$name" | tr '[:upper:]' '[:lower:]')"
+    name=$(repo_path_from_uri "$uri") || {
+      echo "❌ Unable to derive a project name from: $uri" >&2
+      return 1
+    }
   fi
 
   name=$(unique_name "$name")
@@ -292,6 +335,8 @@ cmd_clone() {
     echo "❌ git command not found. Please install Git." >&2
     return 1
   fi
+
+  mkdir -p "$(dirname "$target")"
 
   echo "📦 Cloning $uri → $target..." >&2
   git clone "$uri" "$target" >&2 && echo "$target" && exit 0
@@ -389,6 +434,8 @@ cmd_help() {
   TIPS:
     • PROJ_PATH env var overrides the default ~/projects directory
     • Folders with only subfolders (no files) are expanded one level
+    • Clones mirror the remote namespace: git@github.com:acme/api.git
+      lands in $PROJ_PATH/acme/api. Pass an explicit [name] to override.
 EOF
 }
 

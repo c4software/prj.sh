@@ -105,11 +105,22 @@ Without a query, press <kbd>Enter</kbd> to `cd` into the selected project, or us
 
 ### Git Integration
 
-Clone repositories directly:
+Clone repositories directly. The namespace carried by the URL is reused to build
+the local tree, so your projects folder mirrors the remote layout:
 
 ```bash
 proj clone https://github.com/user/repo.git
-# → ~/projets/repo
+# → ~/projets/user/repo
+
+proj clone git@gitlab.com:acme/team/api.git
+# → ~/projets/acme/team/api
+```
+
+Pass an explicit name to opt out of that layout:
+
+```bash
+proj clone https://github.com/user/repo.git my-repo
+# → ~/projets/my-repo
 ```
 
 Or just pass a Git URL directly:
