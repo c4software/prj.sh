@@ -66,20 +66,22 @@ get_modified_epoch() {
   echo "${epoch:-0}"
 }
 
+# Sets AGE to a human age ("today", "3d ago"…): a variable rather than stdout,
+# so callers looping over every project don't pay a subshell per call.
 epoch_to_age() {
   local mod_epoch="${1:-0}"
   local epoch_now="${2:-$(date +%s)}"
   local diff=$(((epoch_now - mod_epoch) / 86400))
   if ((diff < 1)); then
-    echo "today"
+    AGE="today"
   elif ((diff < 7)); then
-    echo "${diff}d ago"
+    AGE="${diff}d ago"
   elif ((diff < 30)); then
-    echo "$((diff / 7))w ago"
+    AGE="$((diff / 7))w ago"
   elif ((diff < 365)); then
-    echo "$((diff / 30))mo ago"
+    AGE="$((diff / 30))mo ago"
   else
-    echo "$((diff / 365))y ago"
+    AGE="$((diff / 365))y ago"
   fi
 }
 
@@ -146,12 +148,61 @@ collect_projects() {
 }
 
 # Prints "epoch<space>path" for every project, most recently modified first.
+#
+# Same dates as get_modified_epoch, but with a single `stat` call for every
+# project instead of a few processes per project: the paths to stat are
+# gathered first, then each mtime is mapped back to its project by position.
 sorted_projects() {
-  local full
-  while IFS= read -r full; do
-    [[ -z "$full" ]] && continue
-    printf '%s %s\n' "$(get_modified_epoch "$full")" "$full"
-  done < <(collect_projects) | sort -rn
+  local -a dirs=() files=() owners=() mtimes=() git_epoch=()
+  local dir f i line
+
+  while IFS= read -r dir; do
+    [[ -n "$dir" ]] && dirs+=("$dir")
+  done < <(collect_projects)
+  ((${#dirs[@]})) || return 0
+
+  # owners[k] = "<project index>:d" (the dir itself) or ":g" (a .git entry).
+  for i in "${!dirs[@]}"; do
+    dir="${dirs[i]}"
+    files+=("$dir")
+    owners+=("$i:d")
+    if [[ -d "$dir/.git" ]]; then
+      for f in "$dir/.git/refs" "$dir/.git/COMMIT_EDITMSG"; do
+        if [[ -e "$f" || -L "$f" ]]; then
+          files+=("$f")
+          owners+=("$i:g")
+        fi
+      done
+    fi
+  done
+
+  while IFS= read -r line; do
+    mtimes+=("$line")
+  done < <(_stat_mtime "${files[@]}")
+
+  # If stat skipped a path, positions no longer line up: fall back to the
+  # per-project computation rather than show wrong dates.
+  if ((${#mtimes[@]} != ${#files[@]})); then
+    for dir in "${dirs[@]}"; do
+      printf '%s %s\n' "$(get_modified_epoch "$dir")" "$dir"
+    done | sort -rn
+    return
+  fi
+
+  # Most recent .git entry per project.
+  local -a dir_epoch=()
+  for i in "${!files[@]}"; do
+    local idx="${owners[i]%:*}" m="${mtimes[i]}"
+    if [[ "${owners[i]}" == *:d ]]; then
+      dir_epoch[idx]="$m"
+    elif [[ -z "${git_epoch[idx]:-}" ]] || ((m > git_epoch[idx])); then
+      git_epoch[idx]="$m"
+    fi
+  done
+
+  for i in "${!dirs[@]}"; do
+    printf '%s %s\n' "${git_epoch[i]:-${dir_epoch[i]:-0}}" "${dirs[i]}"
+  done | sort -rn
 }
 
 # === Check projects dir exists ===
@@ -210,7 +261,7 @@ selector() {
     return
   fi
 
-  local epoch_now mod_epoch full dir age entry
+  local epoch_now mod_epoch full dir entry line AGE
   epoch_now=$(date +%s)
 
   local choices=()
@@ -225,8 +276,9 @@ selector() {
       continue
     fi
 
-    age=$(epoch_to_age "$mod_epoch" "$epoch_now")
-    choices+=("$(printf "%s\t%-40s  %s" "$full" "$dir" "$age")")
+    epoch_to_age "$mod_epoch" "$epoch_now"
+    printf -v line "%s\t%-40s  %s" "$full" "$dir" "$AGE"
+    choices+=("$line")
   done < <(sorted_projects)
 
   if [[ ${#choices[@]} -eq 0 ]] && [[ -z "$query" ]]; then
@@ -465,14 +517,15 @@ cmd_list() {
   echo "📂 Projects in $PROJ_PATH  (sorted by last modification)"
   echo
 
-  local entry full mod_epoch dir epoch_now
+  local entry full mod_epoch dir epoch_now AGE
   epoch_now=$(date +%s)
   while IFS= read -r entry; do
     [[ -z "$entry" ]] && continue
     mod_epoch="${entry%% *}"
     full="${entry#* }"
     dir="${full#"$PROJ_PATH/"}"
-    printf "  %-35s  %s\n" "$dir" "$(epoch_to_age "$mod_epoch" "$epoch_now")"
+    epoch_to_age "$mod_epoch" "$epoch_now"
+    printf "  %-35s  %s\n" "$dir" "$AGE"
   done <<<"$entries"
 }
 
