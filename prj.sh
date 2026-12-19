@@ -3,46 +3,73 @@
 # Requires: fzf, gum, git
 
 PROJ_PATH="${PROJ_PATH:-${HOME}/projets}"
+# Drop trailing slashes so "${full#"$PROJ_PATH/"}" strips the prefix reliably.
+while [[ "$PROJ_PATH" == */ && "$PROJ_PATH" != / ]]; do PROJ_PATH="${PROJ_PATH%/}"; done
 
 # === Helpers ===
+
+# Hands the directory to cd into back to the `proj` shell function.
+# The function passes a file in PROJ_CD_FILE, so stdout stays on the terminal
+# (list, help, TUIs…). Run directly, without the function, the path is printed.
+emit_cd() {
+  if [[ -n "${PROJ_CD_FILE:-}" ]]; then
+    printf '%s' "$1" >"$PROJ_CD_FILE"
+  else
+    echo "$1"
+  fi
+  exit 0
+}
+
 unique_name() {
   local base="$1"
   local candidate="$base"
   local i=2
-  while [[ -d "$PROJ_PATH/$candidate" ]]; do
+  while [[ -e "$PROJ_PATH/$candidate" ]]; do
     candidate="${base}-$i"
     ((i++))
   done
   echo "$candidate"
 }
 
-# Depending of the OS, stat has different syntax. 
+# Cleans a relative path segment by segment: spaces become dashes, characters
+# outside [a-zA-Z0-9_.-] are dropped, and empty, "." and ".." segments are
+# removed, so the result can never leave PROJ_PATH. Fails if nothing is left.
+sanitize_rel_path() {
+  local -a raw=() parts=()
+  local seg
+  IFS='/' read -ra raw <<<"$1"
+  for seg in "${raw[@]}"; do
+    seg="${seg// /-}"
+    seg="${seg//[^a-zA-Z0-9_.-]/}"
+    [[ -z "$seg" || "$seg" == "." || "$seg" == ".." ]] && continue
+    parts+=("$seg")
+  done
+  [[ ${#parts[@]} -eq 0 ]] && return 1
+  local IFS='/'
+  echo "${parts[*]}"
+}
+
+# Depending of the OS, stat has different syntax.
 # This function abstracts that away and returns the most recent modification epoch for a project dir (considering .git if present).
-if stat --version >/dev/null 2>&1; then
-  get_modified_epoch() {
-    local dir="$1"
-    if [[ -d "$dir/.git" ]]; then
-      stat -c %Y "$dir/.git/refs" "$dir/.git/COMMIT_EDITMSG" 2>/dev/null | sort -rn | head -n1
-    else
-      stat -c %Y "$dir" 2>/dev/null
-    fi
-  }
+if stat -c %Y / >/dev/null 2>&1; then
+  _stat_mtime() { stat -c %Y "$@" 2>/dev/null; }
 else
-  get_modified_epoch() {
-    local dir="$1"
-    if [[ -d "$dir/.git" ]]; then
-      stat -f %m "$dir/.git/refs" "$dir/.git/COMMIT_EDITMSG" 2>/dev/null | sort -rn | head -n1
-    else
-      stat -f %m "$dir" 2>/dev/null
-    fi
-  }
+  _stat_mtime() { stat -f %m "$@" 2>/dev/null; }
 fi
 
+get_modified_epoch() {
+  local dir="$1" epoch=""
+  if [[ -d "$dir/.git" ]]; then
+    epoch=$(_stat_mtime "$dir/.git/refs" "$dir/.git/COMMIT_EDITMSG" | sort -rn | head -n1)
+  fi
+  [[ -z "$epoch" ]] && epoch=$(_stat_mtime "$dir")
+  echo "${epoch:-0}"
+}
+
 epoch_to_age() {
-  local mod_epoch="$1"
-  local epoch_now diff
-  epoch_now=$(date +%s)
-  diff=$(((epoch_now - mod_epoch) / 86400))
+  local mod_epoch="${1:-0}"
+  local epoch_now="${2:-$(date +%s)}"
+  local diff=$(((epoch_now - mod_epoch) / 86400))
   if ((diff < 1)); then
     echo "today"
   elif ((diff < 7)); then
@@ -62,9 +89,9 @@ epoch_to_age() {
 # Each queue entry is "path:remaining_depth".
 #
 # For each dir we encounter:
-#   - Has visible files (non-hidden) → it's a project, emit it.
-#   - No visible files + has subdirs + depth remaining → push subdirs onto queue.
-#   - No visible files + no subdirs (or depth exhausted) → emit as-is (empty leaf).
+#   - Is a git repo, or has visible files (non-hidden) → it's a project, emit it.
+#   - Otherwise, has subdirs + depth remaining → push subdirs onto queue.
+#   - Otherwise (no subdirs, or depth exhausted) → emit as-is (empty leaf).
 #
 # Why globs instead of `find | grep -q`:
 #   find+grep spawns 2 processes per directory. Globs run in the current shell,
@@ -88,11 +115,16 @@ collect_projects() {
     dir="${item%:*}"
     depth="${item##*:}"
 
-    # Glob `dir/*` matches only non-hidden entries; check for at least one file.
+    # A git repo is always a project, even with only dotfiles and subdirs at its root.
     found=0
-    for f in "$dir"/*; do
-      [[ -f "$f" ]] && { found=1; break; }
-    done
+    [[ -e "$dir/.git" ]] && found=1
+
+    # Glob `dir/*` matches only non-hidden entries; check for at least one file.
+    if ((!found)); then
+      for f in "$dir"/*; do
+        [[ -f "$f" ]] && { found=1; break; }
+      done
+    fi
 
     if ((found)); then
       echo "$dir"
@@ -113,11 +145,20 @@ collect_projects() {
   done
 }
 
+# Prints "epoch<space>path" for every project, most recently modified first.
+sorted_projects() {
+  local full
+  while IFS= read -r full; do
+    [[ -z "$full" ]] && continue
+    printf '%s %s\n' "$(get_modified_epoch "$full")" "$full"
+  done < <(collect_projects) | sort -rn
+}
+
 # === Check projects dir exists ===
 check_proj_path() {
   if [[ ! -d "$PROJ_PATH" ]]; then
-    echo "❌ Projects directory not found: $PROJ_PATH"
-    echo "   Create it manually or set PROJ_PATH to an existing directory."
+    echo "❌ Projects directory not found: $PROJ_PATH" >&2
+    echo "   Create it manually or set PROJ_PATH to an existing directory." >&2
     return 1
   fi
 }
@@ -129,24 +170,30 @@ run_action() {
 
   case "$action" in
   cd)
-    echo "$full_path"
-    exit 0
+    emit_cd "$full_path"
     ;;
   open)
-    open "$full_path" 2>/dev/null || xdg-open "$full_path" 2>/dev/null || echo "❌ 'open' command not available."
-    exit 2
-    ;;
-  code)
-    code "$full_path" 2>/dev/null || echo "❌ 'code' command not found."
-    exit 2
+    # xdg-open first: on some Linux distros `open` is openvt, not a file opener.
+    if command -v xdg-open >/dev/null 2>&1; then
+      xdg-open "$full_path" >/dev/null 2>&1
+    elif command -v open >/dev/null 2>&1; then
+      open "$full_path"
+    else
+      echo "❌ Neither 'xdg-open' nor 'open' is available." >&2
+      exit 1
+    fi
+    exit
     ;;
   opencode)
-    opencode "$full_path" 2>/dev/null || echo "❌ 'opencode' command not found."
-    exit 2
+    command -v opencode >/dev/null 2>&1 || { echo "❌ 'opencode' command not found." >&2; exit 1; }
+    opencode "$full_path"
+    exit
     ;;
   claude)
-    claude "$full_path" 2>/dev/null || echo "❌ 'claude' command not found."
-    exit 2
+    # claude takes a prompt, not a directory: start it from inside the project.
+    command -v claude >/dev/null 2>&1 || { echo "❌ 'claude' command not found." >&2; exit 1; }
+    cd "$full_path" && claude
+    exit
     ;;
   esac
 }
@@ -159,87 +206,77 @@ selector() {
 
   # Detect if query looks like a Git URL and auto-clone
   if [[ -n "$query" ]] && [[ "$query" =~ ^(https?://|git@|ssh://) || "$query" =~ \.git$ ]]; then
-    cmd_clone "$query"
+    cmd_clone "$query" "${2:-}"
     return
   fi
 
   local epoch_now mod_epoch full dir age entry
   epoch_now=$(date +%s)
 
-  # Build list sorted by modification date descending
-  local tmp_list=()
-  while IFS= read -r full; do
-    [[ -z "$full" ]] && continue
-    mod_epoch=$(get_modified_epoch "$full")
-    tmp_list+=("${mod_epoch} ${full}")
-  done < <(collect_projects)
-
-  IFS=$'\n' sorted=($(printf '%s\n' "${tmp_list[@]}" | sort -rn))
-  unset IFS
-
   local choices=()
   while IFS= read -r entry; do
     [[ -z "$entry" ]] && continue
     mod_epoch="${entry%% *}"
     full="${entry#* }"
-    dir="${full#$PROJ_PATH/}"
+    dir="${full#"$PROJ_PATH/"}"
 
     # Filter by query
     if [[ -n "$query" ]] && [[ "$dir" != *"$query"* ]]; then
       continue
     fi
 
-    age=$(epoch_to_age "$mod_epoch")
+    age=$(epoch_to_age "$mod_epoch" "$epoch_now")
     choices+=("$(printf "%s\t%-40s  %s" "$full" "$dir" "$age")")
-  done < <(printf '%s\n' "${sorted[@]}")
+  done < <(sorted_projects)
 
   if [[ ${#choices[@]} -eq 0 ]] && [[ -z "$query" ]]; then
-    echo "📂 No projects found in $PROJ_PATH"
+    echo "📂 No projects found in $PROJ_PATH" >&2
     return 1
   fi
 
   # autojump-style: with a query, jump directly to the first (most recent) match
   if [[ -n "$query" ]] && [[ ${#choices[@]} -gt 0 ]]; then
-    local first_path
-    first_path=$(echo "${choices[0]}" | cut -f1)
-    run_action cd "$first_path"
-    return
+    run_action cd "${choices[0]%%$'\t'*}"
   fi
 
-  choices+=("NEW	+ New project	")
+  # Reaching the picker with a query means nothing matched: only offer to create it.
+  if [[ -n "$query" ]]; then
+    choices+=("NEW	+ New project: $query	")
+  else
+    choices+=("NEW	+ New project	")
+  fi
 
+  # fzf runs --preview through $SHELL: force bash, the snippet below is bash.
   local user_selection
   user_selection=$(printf "%s\n" "${choices[@]}" |
-    fzf --ansi --reverse --height=30 \
+    SHELL="$(command -v bash)" fzf --ansi --reverse --height=30 \
       --with-nth=2.. \
       --delimiter=$'\t' \
       --prompt="Select a project: " \
       --header="$(printf '%d projects in %s' "$((${#choices[@]} - 1))" "$PROJ_PATH")" \
       --footer="Enter: cd  |  Ctrl-O: open  |  Ctrl-E: opencode  |  Ctrl-A: claude  |  Ctrl-N: new" \
       --expect=enter,ctrl-o,ctrl-e,ctrl-a,ctrl-n \
-      --query="$query" \
-      --preview='dir={1}; if [[ ! -d "$dir" ]]; then echo "(new project)"; else readme=$(find "$dir" -maxdepth 1 -iname "readme*" -type f 2>/dev/null | head -1); if [[ -n "$readme" ]]; then if command -v bat >/dev/null 2>&1; then bat --style=plain --color=always "$readme"; else cat "$readme"; fi; else ls --color=always -lAh --group-directories-first "$dir"; fi; fi' \
+      --preview='dir={1}; if [[ ! -d "$dir" ]]; then echo "(new project)"; else readme=$(find "$dir" -maxdepth 1 -iname "readme*" -type f 2>/dev/null | head -1); if [[ -n "$readme" ]]; then if command -v bat >/dev/null 2>&1; then bat --style=plain --color=always "$readme"; else cat "$readme"; fi; else ls --color=always -lAh --group-directories-first "$dir" 2>/dev/null || ls -lAh "$dir"; fi; fi' \
       --preview-window=down:5:wrap)
 
   local key selected
   key=$(echo "$user_selection" | head -n1)
-  selected=$(echo "$user_selection" | tail -n1)
+  selected=$(echo "$user_selection" | sed -n 2p)
 
-  [[ -z "$selected" ]] && return 0
-
-  # Handle new project
-  if [[ "$key" == "ctrl-n" ]] || [[ "$selected" == NEW* ]]; then
+  # Ctrl-N works even when nothing matches; any other key needs a selection.
+  if [[ "$key" == "ctrl-n" ]] || [[ "$selected" == NEW$'\t'* ]]; then
     cmd_new "$query"
     return
   fi
 
-  local full_path
-  full_path=$(echo "$selected" | cut -f1)
+  [[ -z "$selected" ]] && return 0
+
+  local full_path="${selected%%$'\t'*}"
 
   case "$key" in
   enter) run_action cd "$full_path" ;;
   ctrl-o) run_action open "$full_path" ;;
-ctrl-e) run_action opencode "$full_path" ;;
+  ctrl-e) run_action opencode "$full_path" ;;
   ctrl-a) run_action claude "$full_path" ;;
   esac
 }
@@ -260,13 +297,23 @@ cmd_new() {
 
   local base="${name// /-}"
   base="${base//[^a-zA-Z0-9_-]/}"
+  if [[ -z "$base" ]]; then
+    echo "❌ Invalid project name: $name (use letters, digits, '-' or '_')" >&2
+    return 1
+  fi
   base=$(unique_name "$base")
 
   local dir="$PROJ_PATH/$base"
-  mkdir -p "$dir"
+  mkdir -p "$dir" || return 1
   echo "✅ Created $dir" >&2
-  echo "$dir"
-  exit 0
+  emit_cd "$dir"
+}
+
+# Strips trailing slashes and a trailing ".git" from a URI.
+_trim_uri() {
+  local uri="$1"
+  while [[ "$uri" == */ ]]; do uri="${uri%/}"; done
+  echo "${uri%.git}"
 }
 
 # Extracts the "namespace/repo" path carried by a git URI, so a clone mirrors
@@ -277,37 +324,64 @@ cmd_new() {
 #   ssh://git@host:2222/acme/api.git     → acme/api
 #   /srv/git/api.git                     → api          (no namespace available)
 repo_path_from_uri() {
-  local uri="${1%/}"
-  local path
+  local uri path
+  uri=$(_trim_uri "$1")
 
   if [[ "$uri" == file://* ]]; then
     path="${uri#file://}" # local repo behind a URL: no namespace to reuse
     path="${path##*/}"
   elif [[ "$uri" == *://* ]]; then
     path="${uri#*://}" # drop scheme
-    path="${path#*@}"  # drop user@
-    path="${path#*/}"  # drop host[:port]
+    [[ "$path" == */* ]] || return 1 # host only, no repository path
+    path="${path#*/}"  # drop [user@]host[:port]
   elif [[ "$uri" == *:* && "$uri" != /* ]]; then
     path="${uri#*:}" # scp-like syntax: user@host:namespace/repo.git
   else
     path="${uri##*/}" # plain local path: keep the repo dir only
   fi
 
-  path="${path%.git}"
+  path=$(sanitize_rel_path "$path") || return 1
+  echo "$path" | tr '[:upper:]' '[:lower:]'
+}
 
-  # Sanitize each segment, drop the empty/traversal ones, rejoin with "/".
-  local -a parts=()
-  local seg
-  local IFS='/'
-  for seg in $path; do
-    seg="${seg// /-}"
-    seg="${seg//[^a-zA-Z0-9_.-]/}"
-    [[ -z "$seg" || "$seg" == "." || "$seg" == ".." ]] && continue
-    parts+=("$(echo "$seg" | tr '[:upper:]' '[:lower:]')")
-  done
+# Identifies a repository regardless of how its URI is spelled: the https and
+# ssh forms of a remote give the same "host/namespace/repo", while the same
+# namespace on two hosts (github vs gitlab) stays distinct.
+repo_id_from_uri() {
+  local uri host path resolved
+  uri="$1"
 
-  [[ ${#parts[@]} -eq 0 ]] && return 1
-  echo "${parts[*]}"
+  if [[ "$uri" == file://* || "$uri" == /* || "$uri" == .* || "$uri" != *:* ]]; then
+    path="${uri#file://}"
+    while [[ "$path" == */ ]]; do path="${path%/}"; done
+    # Local repository: compare resolved absolute paths (resolved before
+    # dropping ".git", so bare repos like /srv/git/api.git are found).
+    if [[ -d "$path" ]] && resolved=$(cd "$path" 2>/dev/null && pwd -P); then
+      path="$resolved"
+    fi
+    path="${path%.git}"
+    [[ -n "$path" ]] || return 1
+    echo "local:$path"
+    return
+  fi
+
+  uri=$(_trim_uri "$uri")
+  if [[ "$uri" == *://* ]]; then
+    uri="${uri#*://}"
+    [[ "$uri" == */* ]] || return 1
+    host="${uri%%/*}"
+    path="${uri#*/}"
+    host="${host##*@}" # drop user@
+    host="${host%%:*}" # drop :port
+  else
+    host="${uri%%:*}"
+    host="${host##*@}"
+    path="${uri#*:}"
+  fi
+
+  path=$(sanitize_rel_path "$path") || return 1
+  [[ -n "$host" ]] || return 1
+  echo "$host/$path" | tr '[:upper:]' '[:lower:]'
 }
 
 # === Clone repo ===
@@ -319,8 +393,16 @@ cmd_clone() {
   local custom="${2:-}"
   local name
 
+  if ! command -v git >/dev/null 2>&1; then
+    echo "❌ git command not found. Please install Git." >&2
+    return 1
+  fi
+
   if [[ -n "$custom" ]]; then
-    name="${custom// /-}"
+    name=$(sanitize_rel_path "$custom") || {
+      echo "❌ Invalid project name: $custom" >&2
+      return 1
+    }
   else
     name=$(repo_path_from_uri "$uri") || {
       echo "❌ Unable to derive a project name from: $uri" >&2
@@ -328,25 +410,53 @@ cmd_clone() {
     }
   fi
 
+  # Already cloned? Open the existing checkout instead of cloning it again.
+  local existing="$PROJ_PATH/$name"
+  if [[ -e "$existing/.git" ]]; then
+    local origin wanted_id origin_id
+    origin=$(git -C "$existing" remote get-url origin 2>/dev/null)
+    wanted_id=$(repo_id_from_uri "$uri")
+    origin_id=$(repo_id_from_uri "$origin")
+    if [[ -n "$wanted_id" && "$wanted_id" == "$origin_id" ]]; then
+      echo "📂 Already cloned, opening $existing" >&2
+      run_action cd "$existing"
+    fi
+  fi
+
   name=$(unique_name "$name")
   local target="$PROJ_PATH/$name"
 
-  if ! command -v git >/dev/null 2>&1; then
-    echo "❌ git command not found. Please install Git." >&2
-    return 1
-  fi
-
-  mkdir -p "$(dirname "$target")"
+  # Remember the first parent that does not exist yet, to clean up on failure.
+  local created="" parent
+  parent=$(dirname "$target")
+  while [[ ! -d "$parent" && "$parent" != "$PROJ_PATH" ]]; do
+    created="$parent"
+    parent=$(dirname "$parent")
+  done
+  mkdir -p "$(dirname "$target")" || return 1
 
   echo "📦 Cloning $uri → $target..." >&2
-  git clone "$uri" "$target" >&2 && echo "$target" && exit 0
+  if git clone "$uri" "$target" >&2; then
+    emit_cd "$target"
+  fi
+
+  # Remove the namespace dirs created for nothing, so they don't show as projects.
+  if [[ -n "$created" ]]; then
+    parent=$(dirname "$target")
+    while [[ "$parent" != "$(dirname "$created")" ]] && rmdir "$parent" 2>/dev/null; do
+      parent=$(dirname "$parent")
+    done
+  fi
+  return 1
 }
 
 # === List projects ===
 cmd_list() {
   check_proj_path || return 1
 
-  if [[ -z "$(collect_projects)" ]]; then
+  local entries
+  entries=$(sorted_projects)
+  if [[ -z "$entries" ]]; then
     echo "📂 No projects found in $PROJ_PATH"
     return
   fi
@@ -355,51 +465,55 @@ cmd_list() {
   echo "📂 Projects in $PROJ_PATH  (sorted by last modification)"
   echo
 
-  local tmp_list=()
-  local full mod_epoch
-  while IFS= read -r full; do
-    [[ -z "$full" ]] && continue
-    mod_epoch=$(get_modified_epoch "$full")
-    tmp_list+=("${mod_epoch} ${full}")
-  done < <(collect_projects)
-
-  IFS=$'\n' sorted=($(printf '%s\n' "${tmp_list[@]}" | sort -rn))
-  unset IFS
-
-  local entry dir age
+  local entry full mod_epoch dir epoch_now
+  epoch_now=$(date +%s)
   while IFS= read -r entry; do
     [[ -z "$entry" ]] && continue
     mod_epoch="${entry%% *}"
     full="${entry#* }"
-    dir="${full#$PROJ_PATH/}"
-    age=$(epoch_to_age "$mod_epoch")
-    printf "  %-35s  %s\n" "$dir" "$age"
-  done < <(printf '%s\n' "${sorted[@]}")
+    dir="${full#"$PROJ_PATH/"}"
+    printf "  %-35s  %s\n" "$dir" "$(epoch_to_age "$mod_epoch" "$epoch_now")"
+  done <<<"$entries"
+}
+
+# Absolute path of this script (realpath is missing on older macOS).
+script_abspath() {
+  local src="${BASH_SOURCE[0]}"
+  if command -v realpath >/dev/null 2>&1; then
+    realpath "$src"
+  else
+    printf '%s/%s\n' "$(cd "$(dirname "$src")" && pwd -P)" "$(basename "$src")"
+  fi
 }
 
 # === Init (for zshrc/bashrc) ===
 cmd_init() {
-  local script_path
-  script_path="$(realpath "${BASH_SOURCE[0]}")"
+  local script_q proj_path_q
+  printf -v script_q '%q' "$(script_abspath)"
+  printf -v proj_path_q '%q' "$PROJ_PATH"
 
   cat <<EOF
 # >>> proj initialization >>>
-export PROJ_PATH="$PROJ_PATH"
+export PROJ_PATH=$proj_path_q
 proj() {
   if ! command -v fzf >/dev/null 2>&1; then
-    echo "proj requires fzf. Please install fzf."
-    return 0
+    echo "proj requires fzf. Please install fzf." >&2
+    return 1
   fi
   if ! command -v gum >/dev/null 2>&1; then
-    echo "proj requires gum. Please install gum."
-    return 0
+    echo "proj requires gum. Please install gum." >&2
+    return 1
   fi
-  local result
-  result=\$(bash "$script_path" "\$@")
-  local exit_code=\$?
-  if [[ \$exit_code -eq 0 && -n "\$result" && -d "\$result" ]]; then
-    cd "\$result"
+  local proj_cd_file proj_rc proj_target
+  proj_cd_file=\$(mktemp "\${TMPDIR:-/tmp}/proj.XXXXXX") || return 1
+  PROJ_CD_FILE="\$proj_cd_file" bash $script_q "\$@"
+  proj_rc=\$?
+  proj_target=\$(cat "\$proj_cd_file" 2>/dev/null)
+  rm -f "\$proj_cd_file"
+  if [[ \$proj_rc -eq 0 && -n "\$proj_target" && -d "\$proj_target" ]]; then
+    cd -- "\$proj_target" || return
   fi
+  return \$proj_rc
 }
 # <<< proj initialization <<<
 EOF
@@ -413,7 +527,7 @@ cmd_help() {
   USAGE:
     proj                        # Open project selector
     proj <query>                # Jump to first matching project (autojump-style)
-    proj <git-url>              # Clone a git repo directly
+    proj <git-url> [name]       # Clone a git repo directly
     proj new [name]             # Create a new project folder
     proj clone <uri> [name]     # Clone a git repo (explicit)
     proj list|ls                # List all projects
@@ -432,10 +546,11 @@ cmd_help() {
       eval "$(~/.local/bin/proj init)"
 
   TIPS:
-    • PROJ_PATH env var overrides the default ~/projects directory
-    • Folders with only subfolders (no files) are expanded one level
+    • PROJ_PATH env var overrides the default ~/projets directory
+    • Folders with only subfolders (no files) are expanded, up to 2 levels deep
     • Clones mirror the remote namespace: git@github.com:acme/api.git
       lands in $PROJ_PATH/acme/api. Pass an explicit [name] to override.
+    • Cloning a repo that is already there opens the existing checkout
 EOF
 }
 
@@ -451,7 +566,7 @@ _proj_main() {
   list | ls) cmd_list ;;
   init) cmd_init ;;
   -h | --help | help) cmd_help ;;
-  *) selector "$cmd" ;;
+  *) selector "$cmd" "$@" ;;
   esac
 }
 

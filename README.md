@@ -22,7 +22,7 @@ Tired of `cd`-ing through endless directory trees to find your projects?
 - **Instant fuzzy search** via [`fzf`](https://github.com/junegunn/fzf)
 - **Autojump-style navigation** — `proj <query>` jumps directly to the first match, no picker needed
 - **Smart age display** (days, weeks, months)
-- **Multiple editor integrations** (VS Code, OpenCode, Claude)
+- **Multiple editor integrations** (OpenCode, Claude)
 - **Quick project cloning** via Git (auto-detects Git URLs)
 - **Auto-expanding folders** (shows subdirectories when parent has no files)
 - **Simple Bash script — minimal dependencies**
@@ -55,7 +55,7 @@ echo 'eval "$(~/.local/bin/proj init)"' >> ~/.zshrc # or ~/.bashrc
 ```bash
 proj                           # Browse and open projects interactively
 proj <query>                   # Jump directly to first matching project (autojump-style)
-proj <git-url>                 # Clone a git repository (auto-detects URL)
+proj <git-url> [name]          # Clone a git repository (auto-detects URL)
 proj new [name]                # Create a new project folder
 proj clone <uri> [name]        # Clone a git repository into PROJ_PATH
 proj list|ls                   # List all projects with age
@@ -101,7 +101,7 @@ Without a query, press <kbd>Enter</kbd> to `cd` into the selected project, or us
 - Real-time search powered by `fzf`
 - Displays project age (days, weeks, months, years)
 - Sorted by last modification time
-- Automatically creates new directories if no match is found
+- Offers to create a new project when nothing matches
 
 ### Git Integration
 
@@ -130,20 +130,22 @@ proj https://github.com/user/repo.git
 # Auto-detects and clones automatically
 ```
 
+If the repository is already cloned (same remote, whether over HTTPS or SSH),
+`proj` opens the existing checkout instead of cloning it a second time.
+
 ### Multiple Editor Support
 
 Open projects with your favorite tools using keyboard shortcuts:
 
 - **Enter**: `cd` into the project directory
 - **Ctrl-O**: Open in file manager (Finder/xdg-open)
-- **Ctrl-C**: Open in VS Code
 - **Ctrl-E**: Open with OpenCode
 - **Ctrl-A**: Open with Claude
 - **Ctrl-N**: Create new project
 
 ### Smart Directory Expansion
 
-Projects containing only subdirectories (no files) are automatically expanded one level, showing you the actual working directories without extra navigation.
+Projects containing only subdirectories (no files) are automatically expanded (up to 2 levels deep), showing you the actual working directories without extra navigation.
 
 ### Unique Naming
 
@@ -178,7 +180,6 @@ Default: `~/projets`
 | ↑ / ↓, Ctrl+J/K | Navigate                  |
 | Enter           | cd into project directory |
 | Ctrl+O          | Open in file manager      |
-| Ctrl+C          | Open in VS Code           |
 | Ctrl+E          | Open with OpenCode        |
 | Ctrl+A          | Open with Claude          |
 | Ctrl+N          | Create new project        |
